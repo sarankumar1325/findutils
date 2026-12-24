@@ -1082,6 +1082,9 @@ struct CommandBatchIter<'a> {
     have_pending_command: bool,
     pending_error: Option<XargsError>,
     done: bool,
+    /// Whether any command was yielded, so the end of the input does not run
+    /// an extra empty command after the last full batch was run early.
+    yielded_any: bool,
 }
 
 impl<'a> CommandBatchIter<'a> {
@@ -1098,6 +1101,7 @@ impl<'a> CommandBatchIter<'a> {
             have_pending_command: false,
             pending_error: None,
             done: false,
+            yielded_any: false,
         })
     }
 
@@ -1116,6 +1120,7 @@ impl<'a> CommandBatchIter<'a> {
         self.done = true;
         match last {
             Some(builder) => {
+                self.yielded_any = true;
                 self.pending_error = error;
                 Some(Ok(builder))
             }
@@ -1138,7 +1143,8 @@ impl<'a> Iterator for CommandBatchIter<'a> {
             let arg = match self.args.next() {
                 Ok(Some(arg)) => arg,
                 Ok(None) => {
-                    let run = !self.options.no_run_if_empty || self.have_pending_command;
+                    let run = self.have_pending_command
+                        || (!self.options.no_run_if_empty && !self.yielded_any);
                     let last = self.current_builder.take().filter(|_| run);
                     return self.finish(last, None);
                 }
@@ -1182,12 +1188,26 @@ impl<'a> Iterator for CommandBatchIter<'a> {
                 }
                 self.have_pending_command = true;
                 if ready.is_some() {
+                    self.yielded_any = true;
                     return ready.map(Ok);
                 }
                 continue;
             }
 
             self.have_pending_command = true;
+
+            // A batch that already holds everything -n or -L allows runs now,
+            // without waiting for more input or the end of the input.
+            if self.current_builder().is_complete() {
+                let next_builder = match CommandBuilder::new(self.builder_options) {
+                    Ok(builder) => builder,
+                    Err(e) => return self.finish(None, Some(e)),
+                };
+                let ready = std::mem::replace(self.current_builder(), next_builder);
+                self.have_pending_command = false;
+                self.yielded_any = true;
+                return Some(Ok(ready));
+            }
         }
     }
 }

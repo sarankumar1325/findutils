@@ -1352,3 +1352,36 @@ fn xargs_eof_seekable_stdin() {
     assert!(output.status.success());
     assert_eq!(String::from_utf8_lossy(&output.stdout), "h1\nh2\nh3\n");
 }
+
+#[test]
+#[cfg(unix)]
+fn xargs_runs_full_batch_before_stdin_closes() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    // With -n1 a complete batch runs as soon as it is read, even while stdin
+    // stays open (issue 1135).
+    let mut child = Command::new(env!("CARGO_BIN_EXE_xargs"))
+        .args(["-n1", "/bin/echo"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"a\n").unwrap();
+    stdin.flush().unwrap();
+
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let _ = BufReader::new(stdout).read_line(&mut line);
+        let _ = tx.send(line);
+    });
+    let line = rx.recv_timeout(Duration::from_secs(10));
+    drop(stdin);
+    let _ = child.wait();
+    assert_eq!(line.expect("xargs waited for more input").trim_end(), "a");
+}
